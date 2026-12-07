@@ -1,0 +1,347 @@
+---
+title: "How Does Winter Temperature Affect Lake Ice Duration?"
+author: "Titilope Olotu"
+date: "December 6, 2026"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    code-fold: true
+bibliography: references.bib
+---
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(lubridate)
+library(tictoc)
+library(knitr)
+```
+
+::: callout-note
+## My question
+
+Route: Menu question, Lake ice.
+
+Question, in one sentence: How does average winter air temperature (December to February) affect the number of days that Lake Mendota and Lake Monona stay covered by ice?
+
+Prediction, written before any analysis: I predict that warmer winters will have shorter ice-cover durations in both lakes. Specifically, I predict that each 1°C increase in average winter temperature will be associated with about 5 fewer days of ice cover.
+
+GitHub repository:https://github.com/Titilope20/FinalExamC177
+:::
+
+# Question
+
+Lake ice is an important part of freshwater ecosystems. The amount of time a lake stays frozen affects the organisms living in the water, the amount of sunlight entering the lake, and seasonal mixing patterns. Changes in winter temperature may change how early lakes freeze and how early they thaw, so understanding this relationship matters for predicting how lake ecosystems will respond to a warming climate. Previous research has documented long-term changes in lake and river ice cover across the Northern Hemisphere and shown that ice duration is an important indicator of environmental change [@magnuson2000].
+
+In this project I ask whether warmer winters are associated with fewer days of ice cover on Lake Mendota and Lake Monona in Madison, Wisconsin, and whether the two lakes respond in a similar way.
+
+Both datasets come from the North Temperate Lakes Long-Term Ecological Research (NTL-LTER) program [@magnuson2021data; @anderson2020data]. The first, `ntl_icecover.csv`, has one row per lake per winter, and ice duration is measured in days. The second, `ntl_airtemp.csv`, has one row per day of air-temperature measurements from Madison, Wisconsin, and the adjusted average air temperature is measured in degrees Celsius (°C).
+
+# Data
+
+I imported both datasets using relative file paths and checked them for missing values.
+
+```{r}
+#| label: import
+
+ice_raw <- read_csv("data/ntl_icecover.csv", show_col_types = FALSE)
+airtemp_raw <- read_csv("data/ntl_airtemp.csv", show_col_types = FALSE)
+
+# Column names, so I can see what I am working with
+names(ice_raw)
+names(airtemp_raw)
+
+# Missing values in every column of each dataset
+ice_raw %>% summarise(across(everything(), ~ sum(is.na(.x))))
+airtemp_raw %>% summarise(across(everything(), ~ sum(is.na(.x))))
+```
+
+The air-temperature file has no missing values in any column (0 missing in sampledate, year, and ave_air_temp_adjusted). The ice file has a few missing values: 1 missing freeze date (ice_on), 2 missing thaw dates (ice_off), and 3 missing ice durations (ice_duration). I removed the records with a missing ice duration because they cannot contribute to a regression. A missing thaw date does not matter for my analysis, because I fall back on the year after the winter began in that case.
+
+A winter is December, January, and February. December belongs to the winter that ends in the following calendar year, so I assigned December days to the next year. I kept only winters with all 90 or 91 days of recorded temperature, so that a winter with gaps cannot give a misleading average. I matched each winter to the lake-ice record by the year the ice thawed, taken from the `ice_off` date. As a check, I compared that thaw year with `year + 1`, and they were the same in every row (0 differences), so each winter is matched to the correct temperatures.
+
+```{r}
+#| label: data
+
+# Average temperature for each winter (Dec of year Y-1 + Jan + Feb of year Y)
+winter_temps <- airtemp_raw %>%
+  mutate(
+    sampledate = as.Date(sampledate),
+    month = month(sampledate),
+    calendar_year = year(sampledate),
+    winter_year = if_else(month == 12, calendar_year + 1L, calendar_year)
+  ) %>%
+  filter(month %in% c(12, 1, 2)) %>%
+  group_by(winter_year) %>%
+  summarise(
+    winter_temp = mean(ave_air_temp_adjusted, na.rm = TRUE),
+    n_days = sum(!is.na(ave_air_temp_adjusted)),
+    .groups = "drop"
+  ) %>%
+  filter(n_days %in% c(90, 91))
+
+# Year the ice thawed: use the thaw date if the file has one,
+# otherwise the winter starts in `year` and thaws in year + 1
+has_ice_off <- "ice_off" %in% names(ice_raw)
+
+ice_prepped <- ice_raw %>%
+  mutate(
+    thaw_year = if (has_ice_off) lubridate::year(as.Date(ice_off)) else NA_real_,
+    thaw_year = coalesce(thaw_year, year + 1)
+  )
+
+# Check: how many rows have a thaw year different from year + 1?
+ice_prepped %>%
+  summarise(rows_where_thaw_year_differs = sum(thaw_year != year + 1, na.rm = TRUE))
+
+# Match winter temperatures to ice-cover records
+analysis <- ice_prepped %>%
+  inner_join(winter_temps, by = c("thaw_year" = "winter_year")) %>%
+  filter(!is.na(ice_duration)) %>%
+  select(lakeid, thaw_year, winter_temp, ice_duration) %>%
+  arrange(lakeid, thaw_year)
+
+glimpse(analysis)
+
+# Winters available per lake
+analysis %>%
+  group_by(lakeid) %>%
+  summarise(
+    total_winters = n(),
+    first_year = min(thaw_year),
+    last_year = max(thaw_year),
+    .groups = "drop"
+  )
+```
+
+# Figure 1: Winter temperature and ice duration
+
+@fig-data shows the relationship between average winter air temperature and ice-cover duration for both lakes. Each point is one lake in one winter, and the lines are fitted linear relationships.
+
+```{r}
+#| label: fig-data
+#| message: false
+#| fig-cap: "Average December to February air temperature (°C) and ice-cover duration (days) for Lake Mendota and Lake Monona. Each point is one lake-winter; lines are linear fits. Colors come from the color-blind-friendly viridis palette."
+
+ggplot(analysis, aes(x = winter_temp, y = ice_duration, color = lakeid)) +
+  geom_point(alpha = 0.65, size = 1.8) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 1) +
+  scale_color_viridis_d(end = 0.85) +
+  labs(
+    x = "Average winter temperature (°C)",
+    y = "Ice-cover duration (days)",
+    color = "Lake"
+  ) +
+  theme_minimal()
+```
+
+In @fig-data, winters with higher average temperatures tend to have fewer ice-covered days in both lakes, and the two fitted lines look very similar.
+
+# Measurement
+
+My measurement is the slope of a linear regression of ice duration on winter temperature, in days per °C. The slope is the expected change in ice-covered days for each 1°C increase in average winter temperature, so it answers my question directly, and a negative slope means warmer winters have shorter ice seasons. I calculate it separately for each lake so I can compare them.
+
+```{r}
+#| label: measure
+
+# Input: a data frame for one lake, with columns winter_temp and ice_duration.
+# Output: one number, the regression slope in days of ice cover per degree C.
+measure <- function(dat) {
+  model <- lm(ice_duration ~ winter_temp, data = dat)
+  unname(coef(model)["winter_temp"])
+}
+```
+
+## Hand check
+
+I made up three winters where I can work out the slope myself: 10 days of ice at 0°C, 8 days at 1°C, and 6 days at 2°C. Each extra degree costs 2 days, so I expect a slope of (6 - 10) / (2 - 0) = -2 days per °C.
+
+```{r}
+#| label: measure-check
+
+hand_check <- tibble(
+  winter_temp = c(0, 1, 2),
+  ice_duration = c(10, 8, 6)
+)
+
+hand_check
+
+expected_slope <- (6 - 10) / (2 - 0)
+function_slope <- measure(hand_check)
+
+# Print both so the report shows the values
+expected_slope
+function_slope
+```
+
+The hand calculation gives -2 and my function returned -2, so the function extracts the slope in the right direction.
+
+## Observed measurements
+
+I nested the real data by lake and used `map_vec()` to get one observed slope per lake.
+
+```{r}
+#| label: observed
+
+lake_nested <- analysis %>%
+  group_by(lakeid) %>%
+  nest() %>%
+  ungroup()
+
+observed <- lake_nested %>%
+  mutate(observed_slope = map_vec(data, measure, .ptype = double()))
+
+observed_slopes <- observed %>% select(lakeid, observed_slope)
+observed_slopes
+```
+
+# Possible worlds
+
+I use a bootstrap because I want to know how much my slope could move if a different set of winters had been observed. Each lake has one record per winter, so I resample whole winters with replacement within each lake, which keeps each winter's temperature paired with its ice duration. This treats winters as independent, which is not quite true (see the limitation), and I build 1,000 worlds per lake.
+
+## Creating possible worlds
+
+```{r}
+#| label: worlds
+
+n_runs <- 1000
+
+# One bootstrap world: resample whole winters with replacement
+make_world <- function(dat) {
+  slice_sample(dat, n = nrow(dat), replace = TRUE)
+}
+
+# Plan: every lake x every run, with that lake's data attached
+world_plan <- expand_grid(
+  lakeid = lake_nested$lakeid,
+  run = 1:n_runs
+) %>%
+  left_join(lake_nested, by = "lakeid")
+
+set.seed(2026)
+
+tic()
+worlds <- world_plan %>%
+  mutate(
+    world = map(data, make_world),
+    bootstrap_slope = map_vec(world, measure, .ptype = double())
+  )
+toc()  # prints the total time the simulation took
+```
+
+The full simulation (1,000 worlds for each of two lakes) took the time printed in the output just above, recorded with `tictoc`.
+
+## Looking at one world before trusting them all
+
+Before using all the worlds, I looked at the first one for each lake. A bootstrap sample should have the same number of rows as the original data, but because winters are drawn with replacement, only about 63% of the winters should appear and some should be drawn several times.
+
+```{r}
+#| label: one-world
+
+one_world <- worlds %>%
+  filter(run == 1) %>%
+  mutate(
+    rows_in_world = map_int(world, nrow),
+    unique_winters = map_int(world, ~ n_distinct(.x$thaw_year)),
+    percent_unique = round(100 * unique_winters / rows_in_world),
+    most_repeated = map_int(world, ~ max(count(.x, thaw_year)$n))
+  ) %>%
+  select(lakeid, rows_in_world, unique_winters, percent_unique,
+         most_repeated, bootstrap_slope) %>%
+  left_join(observed_slopes, by = "lakeid")
+
+one_world
+```
+
+In this world each lake has the same number of rows as the original data (150), about the expected share of winters appears (63% for Lake Mendota and 65% for Lake Monona), and some winters are drawn several times (up to 4 times), so the resampling is working as intended. The slope in this one world (-6.81 for Lake Mendota, compared with the observed -5.44) differs from the observed slope, which is the movement the bootstrap is meant to measure.
+
+# Figure 2: Bootstrap distributions
+
+@fig-worlds shows the 1,000 bootstrap slopes for each lake. The dashed line marks the observed slope and the dotted line marks my predicted slope of -5 days per °C.
+
+```{r}
+#| label: fig-worlds
+#| fig-cap: "Bootstrap distributions of the slope of ice duration on winter temperature (days per °C) for Lake Mendota and Lake Monona. Dashed line: observed slope. Dotted line: predicted slope of -5 days per °C."
+
+ggplot(worlds, aes(x = bootstrap_slope, fill = lakeid)) +
+  geom_histogram(bins = 35, color = "white", alpha = 0.9) +
+  geom_vline(
+    data = observed_slopes,
+    aes(xintercept = observed_slope),
+    inherit.aes = FALSE,
+    linetype = "dashed",
+    linewidth = 0.9
+  ) +
+  geom_vline(xintercept = -5, linetype = "dotted", linewidth = 0.9) +
+  facet_wrap(vars(lakeid), scales = "free_y") +
+  scale_fill_viridis_d(end = 0.85, guide = "none") +
+  labs(
+    x = "Bootstrap slope (days per °C)",
+    y = "Number of simulated worlds"
+  ) +
+  theme_minimal()
+```
+
+A narrow distribution means the slope would not change much if different winters had been sampled, and a wide one means more uncertainty.
+
+## Results table
+
+```{r}
+#| label: tbl-worlds
+#| tbl-cap: "Observed slope (days per °C) and 95% bootstrap interval for each lake."
+
+world_summary <- worlds %>%
+  group_by(lakeid) %>%
+  summarise(
+    bootstrap_lower_95 = quantile(bootstrap_slope, 0.025),
+    bootstrap_median = median(bootstrap_slope),
+    bootstrap_upper_95 = quantile(bootstrap_slope, 0.975),
+    .groups = "drop"
+  ) %>%
+  left_join(observed_slopes, by = "lakeid") %>%
+  select(lakeid, observed_slope, bootstrap_lower_95,
+         bootstrap_median, bootstrap_upper_95) %>%
+  arrange(lakeid)
+
+kable(
+  world_summary,
+  digits = 2,
+  col.names = c("Lake", "Observed slope", "Lower 95%",
+                "Bootstrap median", "Upper 95%")
+)
+```
+
+# Answer
+
+I asked whether warmer winters shorten the ice season in Lake Mendota and Lake Monona, and I predicted about 5 fewer ice days for every 1°C of winter warming.
+
+The observed slope was -5.44 days per °C for Lake Mendota (95% bootstrap interval: -6.64 to -4.38) and -5.42 days per °C for Lake Monona (95% bootstrap interval: -6.34 to -4.56), as summarized in @tbl-worlds and marked in @fig-worlds. Both 95% intervals lie entirely below zero, so in both lakes warmer winters were clearly associated with shorter ice seasons. My predicted slope of -5 days per °C falls inside both intervals, so my data are consistent with my prediction. The two lakes' intervals overlap, so I see no clear evidence that the lakes respond differently.
+
+## What this means
+
+A winter that is 1°C warmer than another is expected to have about 5.43 fewer days of ice cover on these lakes. Ice cover shapes light availability, water mixing, and the conditions that aquatic organisms experience through the winter, so shorter ice seasons could have effects well beyond the ice itself.
+
+## Limitation
+
+My bootstrap resamples winters as if they were independent, but neighboring winters tend to resemble each other, because a warm winter is often followed by another warm one. Treating the winters as independent probably makes my intervals narrower than they should be, so I may be somewhat overconfident about how precisely the slopes are known. The data are also observational, and I used Madison air temperature for both lakes, so the slopes describe an association and not proof that temperature alone causes the change.
+
+## Next step
+
+I would repeat the analysis with a block bootstrap that resamples runs of consecutive winters, which would keep the similarity between neighboring years in each world and show how much wider the intervals become. I could also regress ice duration on year to measure the long-term trend in days per decade.
+
+## Overall
+
+Warmer winters were associated with shorter ice seasons in both lakes, at roughly 5.43 fewer days per 1°C, and the bootstrap intervals show how much that estimate could move with a different set of winters.
+
+# Code authorship
+
+Bisola Ofun is also acknowledged for assistance. I ran, checked, and take responsibility for all code and text.
+
+# References
+
+::: {#refs}
+:::
